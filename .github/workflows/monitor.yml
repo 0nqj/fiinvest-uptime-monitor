@@ -1,0 +1,99 @@
+name: Monitor de disponibilidade
+
+on:
+  schedule:
+    - cron: '2-57/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Operação do monitor
+        type: choice
+        required: true
+        default: check-only
+        options:
+          - check-only
+          - simulate-alert
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fi-health-monitor
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    if: >-
+      (github.event_name == 'schedule' && vars.MONITOR_ENABLED == 'true') ||
+      (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' &&
+      github.ref_name == github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Ler o código do monitor
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Conferir as URLs públicas
+        if: github.event_name == 'workflow_dispatch' && inputs.operation == 'check-only'
+        run: node monitor.cjs --check-only
+
+      - name: Enviar alerta de teste
+        if: github.event_name == 'workflow_dispatch' && inputs.operation == 'simulate-alert'
+        env:
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+        run: node monitor.cjs --simulate-alert
+
+      - name: Restaurar estado do monitor
+        if: github.event_name == 'schedule'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .monitor-state/state.json
+          key: fi-health-v1-${{ github.run_id }}-${{ github.run_attempt }}-prepared
+          restore-keys: |
+            fi-health-v1-
+
+      - name: Sondar serviços e preparar eventos
+        if: github.event_name == 'schedule'
+        id: prepare
+        run: node monitor.cjs --prepare
+
+      - name: Guardar estado preparado
+        if: steps.prepare.outputs.changed == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .monitor-state/state.json
+          key: fi-health-v1-${{ github.run_id }}-${{ github.run_attempt }}-prepared
+
+      - name: Verificar que o evento pendente foi guardado
+        if: steps.prepare.outputs.changed == 'true' && steps.prepare.outputs.pending == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .monitor-state/state.json
+          key: fi-health-v1-${{ github.run_id }}-${{ github.run_attempt }}-prepared
+          lookup-only: true
+          fail-on-cache-miss: true
+
+      - name: Enviar notificações pendentes
+        if: steps.prepare.outputs.pending == 'true'
+        id: notify
+        env:
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+        run: node monitor.cjs --send-pending
+
+      - name: Guardar resultado de entrega
+        if: ${{ !cancelled() && steps.notify.outputs.changed == 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .monitor-state/state.json
+          key: fi-health-v1-${{ github.run_id }}-${{ github.run_attempt }}-final
+
+      - name: Verificar que a entrega foi registrada
+        if: ${{ !cancelled() && steps.notify.outputs.changed == 'true' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .monitor-state/state.json
+          key: fi-health-v1-${{ github.run_id }}-${{ github.run_attempt }}-final
+          lookup-only: true
+          fail-on-cache-miss: true
